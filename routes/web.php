@@ -9,6 +9,16 @@ Route::get('/', function () {
     return view('welcome');
 })->name('home');
 
+Route::get('/health', function () {
+    return response()->json([
+        'status' => 'healthy',
+        'timestamp' => now()->toIso8601String(),
+        'laravel_version' => app()->version(),
+        'php_version' => PHP_VERSION,
+        'environment' => app()->environment(),
+    ]);
+})->name('health');
+
 Route::view('dashboard', 'dashboard')
     ->middleware(['auth', 'verified'])
     ->name('dashboard');

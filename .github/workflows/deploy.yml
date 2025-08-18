@@ -1,0 +1,243 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+        default: staging
+
+jobs:
+  test:
+    uses: ./.github/workflows/tests.yml
+    secrets: inherit
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    name: Build Application
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: 8.4
+          tools: composer:v2
+          coverage: none
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Add Flux Credentials
+        run: composer config http-basic.composer.fluxui.dev "${{ secrets.FLUX_USERNAME }}" "${{ secrets.FLUX_LICENSE_KEY }}"
+
+      - name: Install PHP Dependencies (Production)
+        run: composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader
+
+      - name: Install Node Dependencies
+        run: npm ci
+
+      - name: Build Production Assets
+        run: npm run build
+
+      - name: Create deployment artifact
+        run: |
+          tar -czf app.tar.gz \
+            --exclude=node_modules \
+            --exclude=tests \
+            --exclude=.git \
+            --exclude=.github \
+            --exclude=storage/*.log \
+            --exclude=storage/framework/cache/data/* \
+            --exclude=storage/framework/sessions/* \
+            --exclude=storage/framework/views/* \
+            --exclude=.env \
+            .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-build
+          path: app.tar.gz
+          retention-days: 3
+
+  deploy-staging:
+    if: github.ref == 'refs/heads/develop' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging')
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+    
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: app-build
+
+      - name: Deploy to Staging Server
+        env:
+          HOST: ${{ secrets.STAGING_HOST }}
+          USERNAME: ${{ secrets.STAGING_USERNAME }}
+          KEY: ${{ secrets.STAGING_SSH_KEY }}
+          PORT: ${{ secrets.STAGING_PORT || 22 }}
+        run: |
+          echo "$KEY" > deploy_key
+          chmod 600 deploy_key
+          
+          # Copy artifact to server
+          scp -P $PORT -o StrictHostKeyChecking=no -i deploy_key app.tar.gz $USERNAME@$HOST:/tmp/
+          
+          # Deploy on server
+          ssh -p $PORT -o StrictHostKeyChecking=no -i deploy_key $USERNAME@$HOST << 'EOF'
+            cd /var/www/staging
+            
+            # Backup current deployment
+            if [ -d "current" ]; then
+              mv current backup-$(date +%Y%m%d-%H%M%S)
+            fi
+            
+            # Extract new deployment
+            mkdir current
+            tar -xzf /tmp/app.tar.gz -C current
+            
+            # Copy environment file
+            cp .env.staging current/.env
+            
+            # Set permissions
+            cd current
+            chmod -R 755 storage bootstrap/cache
+            
+            # Run deployment commands
+            php artisan config:cache
+            php artisan route:cache
+            php artisan view:cache
+            php artisan migrate --force
+            php artisan queue:restart
+            
+            # Clean up
+            rm /tmp/app.tar.gz
+            
+            # Keep only last 3 backups
+            cd /var/www/staging
+            ls -t backup-* | tail -n +4 | xargs rm -rf
+          EOF
+          
+          rm deploy_key
+
+      - name: Health Check
+        run: |
+          sleep 10
+          response=$(curl -s -o /dev/null -w "%{http_code}" ${{ vars.STAGING_URL }}/health)
+          if [ $response -eq 200 ]; then
+            echo "Deployment successful!"
+          else
+            echo "Health check failed with status: $response"
+            exit 1
+          fi
+
+  deploy-production:
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'production')
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL }}
+    
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: app-build
+
+      - name: Deploy to Production Server
+        env:
+          HOST: ${{ secrets.PRODUCTION_HOST }}
+          USERNAME: ${{ secrets.PRODUCTION_USERNAME }}
+          KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
+          PORT: ${{ secrets.PRODUCTION_PORT || 22 }}
+        run: |
+          echo "$KEY" > deploy_key
+          chmod 600 deploy_key
+          
+          # Copy artifact to server
+          scp -P $PORT -o StrictHostKeyChecking=no -i deploy_key app.tar.gz $USERNAME@$HOST:/tmp/
+          
+          # Deploy on server with zero-downtime
+          ssh -p $PORT -o StrictHostKeyChecking=no -i deploy_key $USERNAME@$HOST << 'EOF'
+            cd /var/www/production
+            
+            # Create new release directory
+            RELEASE=$(date +%Y%m%d-%H%M%S)
+            mkdir releases/$RELEASE
+            
+            # Extract new deployment
+            tar -xzf /tmp/app.tar.gz -C releases/$RELEASE
+            
+            # Copy environment file
+            cp .env.production releases/$RELEASE/.env
+            
+            # Copy persistent storage
+            ln -nfs /var/www/production/storage/app releases/$RELEASE/storage/app
+            ln -nfs /var/www/production/storage/logs releases/$RELEASE/storage/logs
+            
+            # Set permissions
+            cd releases/$RELEASE
+            chmod -R 755 storage bootstrap/cache
+            
+            # Run deployment commands
+            php artisan config:cache
+            php artisan route:cache
+            php artisan view:cache
+            php artisan migrate --force
+            
+            # Switch symlink (atomic operation for zero-downtime)
+            cd /var/www/production
+            ln -nfs releases/$RELEASE current_new
+            mv -Tf current_new current
+            
+            # Restart services
+            php artisan queue:restart
+            sudo systemctl reload php8.4-fpm
+            sudo systemctl reload nginx
+            
+            # Clean up
+            rm /tmp/app.tar.gz
+            
+            # Keep only last 5 releases
+            cd /var/www/production/releases
+            ls -t | tail -n +6 | xargs rm -rf
+          EOF
+          
+          rm deploy_key
+
+      - name: Health Check
+        run: |
+          sleep 10
+          response=$(curl -s -o /dev/null -w "%{http_code}" ${{ vars.PRODUCTION_URL }}/health)
+          if [ $response -eq 200 ]; then
+            echo "Deployment successful!"
+          else
+            echo "Health check failed with status: $response"
+            exit 1
+          fi
+
+      - name: Notify Deployment
+        if: success()
+        run: |
+          echo "Production deployment completed successfully!"
+          # Add Slack/Discord/Email notification here if needed
